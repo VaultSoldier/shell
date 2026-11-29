@@ -14,8 +14,9 @@ Singleton {
 
     readonly property list<MprisPlayer> list: Mpris.players.values
     // Plasma-style targeting: whichever player played most recently owns the media keys, so
-    // pausing an app and hitting play/pause again resumes that same app.
-    readonly property MprisPlayer active: props.manualActive ?? lastActive ?? list.find(p => getIdentity(p) === GlobalConfig.services.defaultPlayer) ?? list[0] ?? null
+    // pausing an app and hitting play/pause again resumes that same app. A picked player only
+    // wins while it is the one playing, otherwise it falls back behind the last played one.
+    readonly property MprisPlayer active: (props.manualActive?.isPlaying ? props.manualActive : null) ?? lastActive ?? props.manualActive ?? list.find(p => getIdentity(p) === GlobalConfig.services.defaultPlayer) ?? list[0] ?? null
     property alias manualActive: props.manualActive
 
     // Mpris has no "player activated" signal, so diff the set of playing players and keep the
@@ -41,7 +42,7 @@ Singleton {
     function markActive(uid: int): void {
         root.lastActiveUid = uid;
 
-        // Starting playback elsewhere takes the keys over from a manual pick, and picks that
+        // Starting playback elsewhere takes the keys over from a picked player, and picks that
         // point at a player which is gone are dropped instead of lingering.
         const pinned = props.manualActive;
         if (!pinned)
@@ -49,6 +50,14 @@ Singleton {
 
         if (!list.some(p => p === pinned) || (pinned.uniqueId !== uid && !pinned.isPlaying))
             props.manualActive = null;
+    }
+
+    // Picking a player in the dashboard targets it right away, even if it is paused.
+    function pick(player: MprisPlayer): void {
+        props.manualActive = player;
+
+        if (player)
+            root.lastActiveUid = player.uniqueId;
     }
 
     function getIdentity(player: MprisPlayer): string {

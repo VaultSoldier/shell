@@ -47,7 +47,7 @@ Item {
             type: SplitButton.Tonal
             disabled: !Players.list.length
             active: menuItems.find(m => m.modelData === Players.active) ?? menuItems[0] ?? null
-            menu.onItemSelected: item => Players.manualActive = (item as PlayerItem).modelData
+            menu.onItemSelected: item => Players.pick((item as PlayerItem).modelData)
 
             menuItems: playerList.instances
             fallbackIcon: "music_off"
