@@ -13,11 +13,43 @@ Singleton {
     id: root
 
     readonly property list<MprisPlayer> list: Mpris.players.values
-    readonly property MprisPlayer active: props.manualActive ?? list.find(p => getIdentity(p) === GlobalConfig.services.defaultPlayer) ?? list[0] ?? null
+    // Plasma-style targeting: whichever player played most recently owns the media keys, so
+    // pausing an app and hitting play/pause again resumes that same app.
+    readonly property MprisPlayer active: props.manualActive ?? lastActive ?? list.find(p => getIdentity(p) === GlobalConfig.services.defaultPlayer) ?? list[0] ?? null
     property alias manualActive: props.manualActive
+
+    // Mpris has no "player activated" signal, so diff the set of playing players and keep the
+    // id of the one that started last. Falls back to anything currently playing.
+    readonly property MprisPlayer lastActive: list.find(p => p.uniqueId === lastActiveUid) ?? list.find(p => p.isPlaying) ?? null
+    readonly property string playingIds: list.filter(p => p.isPlaying).map(p => p.uniqueId).join(",")
+    property var wasPlayingIds: []
+    // Mpris assigns unique ids per session, so this is deliberately not persisted across reloads.
+    property int lastActiveUid: -1
 
     // Dedup key for progressive metadata (e.g. mpv-mpris/yt-dlp player fills title then artist later).
     property string lastNowPlayingKey: ""
+
+    function syncLastActive(): void {
+        const ids = playingIds ? playingIds.split(",") : [];
+        const started = ids.filter(id => !root.wasPlayingIds.includes(id));
+        root.wasPlayingIds = ids;
+
+        if (started.length)
+            root.markActive(Number(started[0]));
+    }
+
+    function markActive(uid: int): void {
+        root.lastActiveUid = uid;
+
+        // Starting playback elsewhere takes the keys over from a manual pick, and picks that
+        // point at a player which is gone are dropped instead of lingering.
+        const pinned = props.manualActive;
+        if (!pinned)
+            return;
+
+        if (!list.some(p => p === pinned) || (pinned.uniqueId !== uid && !pinned.isPlaying))
+            props.manualActive = null;
+    }
 
     function getIdentity(player: MprisPlayer): string {
         if (!player)
@@ -66,6 +98,9 @@ Singleton {
     }
 
     onActiveChanged: lastNowPlayingKey = ""
+    onPlayingIdsChanged: root.syncLastActive()
+
+    Component.onCompleted: root.syncLastActive()
 
     Connections {
         function onPostTrackChanged(): void {
@@ -136,6 +171,14 @@ Singleton {
     }
 
     IpcHandler {
+        function debug(): string {
+            const a = root.active;
+            const la = root.lastActive;
+            const pinned = props.manualActive;
+            const playing = root.list.filter(p => p.isPlaying).map(p => root.getIdentity(p));
+            return `active=${a ? `${root.getIdentity(a)}#${a.uniqueId}` : "none"} lastActive=${root.getIdentity(la) || "none"} pinned=${root.getIdentity(pinned) || "none"} playing=[${playing.join(", ")}]`;
+        }
+
         function getActive(prop: string): string {
             const active = root.active;
             return active ? active[prop] ?? "Invalid property" : "No active player";
