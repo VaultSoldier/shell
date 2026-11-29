@@ -19,36 +19,39 @@ Singleton {
     readonly property MprisPlayer active: (props.manualActive?.isPlaying ? props.manualActive : null) ?? lastActive ?? props.manualActive ?? list.find(p => getIdentity(p) === GlobalConfig.services.defaultPlayer) ?? list[0] ?? null
     property alias manualActive: props.manualActive
 
-    // Mpris has no "player activated" signal, so diff the set of playing players and keep the
-    // id of the one that started last. Falls back to anything currently playing.
-    readonly property MprisPlayer lastActive: list.find(p => p.uniqueId === lastActiveUid) ?? list.find(p => p.isPlaying) ?? null
-    readonly property string playingIds: list.filter(p => p.isPlaying).map(p => p.uniqueId).join(",")
-    property var wasPlayingIds: []
-    // Mpris assigns unique ids per session, so this is deliberately not persisted across reloads.
-    property int lastActiveUid: -1
+    // Mpris has no "player activated" signal, so the set of playing players is diffed to find the
+    // one that started last. Players are keyed by their dbus service name: `uniqueId` is per track,
+    // not per player, so it is no use as an identifier.
+    readonly property MprisPlayer lastActive: lastActivePlayer ?? list.find(p => p.isPlaying) ?? null
+    property MprisPlayer lastActivePlayer: null
+    readonly property string playingKeys: list.filter(p => p.isPlaying).map(p => p.dbusName).join(",")
+    property var wasPlayingKeys: []
 
     // Dedup key for progressive metadata (e.g. mpv-mpris/yt-dlp player fills title then artist later).
     property string lastNowPlayingKey: ""
 
-    function syncLastActive(): void {
-        const ids = playingIds ? playingIds.split(",") : [];
-        const started = ids.filter(id => !root.wasPlayingIds.includes(id));
-        root.wasPlayingIds = ids;
-
-        if (started.length)
-            root.markActive(Number(started[0]));
+    function isSame(a: MprisPlayer, b: MprisPlayer): bool {
+        return !!a && !!b && a.dbusName === b.dbusName;
     }
 
-    function markActive(uid: int): void {
-        root.lastActiveUid = uid;
+    function syncLastActive(): void {
+        const keys = playingKeys ? playingKeys.split(",") : [];
+        const started = keys.filter(k => !root.wasPlayingKeys.includes(k));
+        root.wasPlayingKeys = keys;
 
-        // Starting playback elsewhere takes the keys over from a picked player, and picks that
-        // point at a player which is gone are dropped instead of lingering.
-        const pinned = props.manualActive;
-        if (!pinned)
+        if (started.length)
+            root.markActive(list.find(p => p.dbusName === started[0]));
+    }
+
+    function markActive(player: MprisPlayer): void {
+        if (!player)
             return;
 
-        if (!list.some(p => p === pinned) || (pinned.uniqueId !== uid && !pinned.isPlaying))
+        root.lastActivePlayer = player;
+
+        // Starting playback elsewhere takes the keys over from a picked player.
+        const pinned = props.manualActive;
+        if (pinned && !isSame(pinned, player) && !pinned.isPlaying)
             props.manualActive = null;
     }
 
@@ -57,7 +60,7 @@ Singleton {
         props.manualActive = player;
 
         if (player)
-            root.lastActiveUid = player.uniqueId;
+            root.lastActivePlayer = list.find(p => isSame(p, player)) ?? player;
     }
 
     function getIdentity(player: MprisPlayer): string {
@@ -107,7 +110,15 @@ Singleton {
     }
 
     onActiveChanged: lastNowPlayingKey = ""
-    onPlayingIdsChanged: root.syncLastActive()
+    onPlayingKeysChanged: root.syncLastActive()
+    onListChanged: {
+        // Players that went away cannot be targeted any more.
+        if (!list.some(p => root.isSame(p, root.lastActivePlayer)))
+            root.lastActivePlayer = null;
+
+        if (!list.some(p => root.isSame(p, props.manualActive)))
+            props.manualActive = null;
+    }
 
     Component.onCompleted: root.syncLastActive()
 
@@ -185,7 +196,8 @@ Singleton {
             const la = root.lastActive;
             const pinned = props.manualActive;
             const playing = root.list.filter(p => p.isPlaying).map(p => root.getIdentity(p));
-            return `active=${a ? `${root.getIdentity(a)}#${a.uniqueId}` : "none"} lastActive=${root.getIdentity(la) || "none"} pinned=${root.getIdentity(pinned) || "none"} playing=[${playing.join(", ")}]`;
+            const ids = root.list.map(p => `${root.getIdentity(p)}#${p.uniqueId}@${p.dbusName}`);
+            return `active=${a ? `${root.getIdentity(a)}@${a.dbusName}` : "none"} lastActive=${root.getIdentity(la) || "none"} pinned=${root.getIdentity(pinned) || "none"} playing=[${playing.join(", ")}] seen=[${ids.join(", ")}] keys=${root.playingKeys}`;
         }
 
         function getActive(prop: string): string {
