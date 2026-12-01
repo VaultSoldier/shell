@@ -16,22 +16,26 @@ Singleton {
     // Plasma-style targeting: whichever player played most recently owns the media keys, so
     // pausing an app and hitting play/pause again resumes that same app. A picked player only
     // wins while it is the one playing, otherwise it falls back behind the last played one.
-    readonly property MprisPlayer active: (props.manualActive?.isPlaying ? props.manualActive : null) ?? lastActive ?? props.manualActive ?? list.find(p => getIdentity(p) === GlobalConfig.services.defaultPlayer) ?? list[0] ?? null
-    property alias manualActive: props.manualActive
+    readonly property MprisPlayer active: (picked?.isPlaying ? picked : null) ?? lastActive ?? picked ?? list.find(p => getIdentity(p) === GlobalConfig.services.defaultPlayer) ?? list[0] ?? null
+    property alias manualActive: props.manualActiveName
 
     // Mpris has no "player activated" signal, so the set of playing players is diffed to find the
-    // one that started last. Players are keyed by their dbus service name: `uniqueId` is per track,
-    // not per player, so it is no use as an identifier.
-    readonly property MprisPlayer lastActive: lastActivePlayer ?? list.find(p => p.isPlaying) ?? null
-    property MprisPlayer lastActivePlayer: null
+    // one that started last. Players are remembered by their dbus service name instead of by the
+    // MprisPlayer object: browsers re-register their MPRIS service per media session, quickshell
+    // then hands back a new object for the same name, and a remembered object points at a dead
+    // player - stale metadata in the UI and media keys going nowhere. `uniqueId` is per track, not
+    // per player, so it is no use as an identifier either.
+    readonly property MprisPlayer picked: findByName(props.manualActiveName)
+    readonly property MprisPlayer lastActive: lastActiveName ? findByName(lastActiveName) : list.find(p => p.isPlaying) ?? null
+    property string lastActiveName: ""
     readonly property string playingKeys: list.filter(p => p.isPlaying).map(p => p.dbusName).join(",")
     property var wasPlayingKeys: []
 
     // Dedup key for progressive metadata (e.g. mpv-mpris/yt-dlp player fills title then artist later).
     property string lastNowPlayingKey: ""
 
-    function isSame(a: MprisPlayer, b: MprisPlayer): bool {
-        return !!a && !!b && a.dbusName === b.dbusName;
+    function findByName(name: string): MprisPlayer {
+        return name ? list.find(p => p.dbusName === name) ?? null : null;
     }
 
     function syncLastActive(): void {
@@ -40,27 +44,28 @@ Singleton {
         root.wasPlayingKeys = keys;
 
         if (started.length)
-            root.markActive(list.find(p => p.dbusName === started[0]));
+            root.markActive(started[0]);
     }
 
-    function markActive(player: MprisPlayer): void {
-        if (!player)
+    function markActive(dbusName: string): void {
+        if (!dbusName)
             return;
 
-        root.lastActivePlayer = player;
+        root.lastActiveName = dbusName;
 
         // Starting playback elsewhere takes the keys over from a picked player.
-        const pinned = props.manualActive;
-        if (pinned && !isSame(pinned, player) && !pinned.isPlaying)
-            props.manualActive = null;
+        const pinned = picked;
+        if (pinned && pinned.dbusName !== dbusName && !pinned.isPlaying)
+            props.manualActiveName = "";
     }
 
     // Picking a player in the dashboard targets it right away, even if it is paused.
     function pick(player: MprisPlayer): void {
-        props.manualActive = player;
+        const name = player?.dbusName ?? "";
+        props.manualActiveName = name;
 
-        if (player)
-            root.lastActivePlayer = list.find(p => isSame(p, player)) ?? player;
+        if (name)
+            root.lastActiveName = name;
     }
 
     function getIdentity(player: MprisPlayer): string {
@@ -112,12 +117,13 @@ Singleton {
     onActiveChanged: lastNowPlayingKey = ""
     onPlayingKeysChanged: root.syncLastActive()
     onListChanged: {
-        // Players that went away cannot be targeted any more.
-        if (!list.some(p => root.isSame(p, root.lastActivePlayer)))
-            root.lastActivePlayer = null;
+        // Players that went away cannot be targeted any more. A player that re-registers under the
+        // same name resolves to the fresh object through findByName, so it needs no handling.
+        if (root.lastActiveName && !list.some(p => p.dbusName === root.lastActiveName))
+            root.lastActiveName = "";
 
-        if (!list.some(p => root.isSame(p, props.manualActive)))
-            props.manualActive = null;
+        if (props.manualActiveName && !list.some(p => p.dbusName === props.manualActiveName))
+            props.manualActiveName = "";
     }
 
     Component.onCompleted: root.syncLastActive()
@@ -141,7 +147,7 @@ Singleton {
     PersistentProperties {
         id: props
 
-        property MprisPlayer manualActive
+        property string manualActiveName: ""
 
         reloadableId: "players"
     }
@@ -194,10 +200,9 @@ Singleton {
         function debug(): string {
             const a = root.active;
             const la = root.lastActive;
-            const pinned = props.manualActive;
             const playing = root.list.filter(p => p.isPlaying).map(p => root.getIdentity(p));
             const ids = root.list.map(p => `${root.getIdentity(p)}#${p.uniqueId}@${p.dbusName}`);
-            return `active=${a ? `${root.getIdentity(a)}@${a.dbusName}` : "none"} lastActive=${root.getIdentity(la) || "none"} pinned=${root.getIdentity(pinned) || "none"} playing=[${playing.join(", ")}] seen=[${ids.join(", ")}] keys=${root.playingKeys}`;
+            return `active=${a ? `${root.getIdentity(a)}@${a.dbusName}` : "none"} lastActive=${root.getIdentity(la) || "none"} pinned=${root.getIdentity(root.picked) || "none"} laName=${root.lastActiveName || "none"} pinName=${props.manualActiveName || "none"} playing=[${playing.join(", ")}] seen=[${ids.join(", ")}] keys=${root.playingKeys}`;
         }
 
         function getActive(prop: string): string {
