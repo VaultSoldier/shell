@@ -20,38 +20,67 @@ Singleton {
     property alias manualActive: props.manualActiveName
 
     // Mpris has no "player activated" signal, so the set of playing players is diffed to find the
-    // one that started last. Players are remembered by their dbus service name instead of by the
-    // MprisPlayer object: browsers re-register their MPRIS service per media session, quickshell
-    // then hands back a new object for the same name, and a remembered object points at a dead
-    // player - stale metadata in the UI and media keys going nowhere. `uniqueId` is per track, not
-    // per player, so it is no use as an identifier either.
-    readonly property MprisPlayer picked: findByName(props.manualActiveName)
-    readonly property MprisPlayer lastActive: lastActiveName ? findByName(lastActiveName) : list.find(p => p.isPlaying) ?? null
+    // one that started last. Players are keyed by dbus service name plus `uniqueId` (the object's
+    // track-change counter): the service name alone is ambiguous, because a player can be
+    // re-registered or replaced behind the same name (e.g. by a proxy like playerctld), and a
+    // remembered object or name-only key would then point at a stale player.
+    readonly property MprisPlayer picked: findByName(props.manualActiveName, manualActiveUid)
+    readonly property MprisPlayer lastActive: lastActiveName ? findByName(lastActiveName, lastActiveUid) : list.find(p => p.isPlaying) ?? null
     property string lastActiveName: ""
-    readonly property string playingKeys: list.filter(p => p.isPlaying).map(p => p.dbusName).join(",")
+    property int lastActiveUid: -1
+    property int manualActiveUid: -1
+    readonly property list<string> playingKeys: list.filter(p => p.isPlaying).map(p => `${p.dbusName}@${p.uniqueId}`)
     property var wasPlayingKeys: []
 
     // Dedup key for progressive metadata (e.g. mpv-mpris/yt-dlp player fills title then artist later).
     property string lastNowPlayingKey: ""
 
-    function findByName(name: string): MprisPlayer {
-        return name ? list.find(p => p.dbusName === name) ?? null : null;
+    // Resolves the remembered player; when its `uniqueId` no longer matches, the name belongs to
+    // a replacement object and the freshest one carrying the name is returned.
+    function findByName(name: string, uid: int): MprisPlayer {
+        if (!name)
+            return null;
+
+        if (uid >= 0) {
+            const exact = list.find(p => p.dbusName === name && p.uniqueId === uid);
+            if (exact)
+                return exact;
+        }
+
+        let fallback = null;
+        let fallbackUid = -1;
+        for (const p of list) {
+            if (p.dbusName === name && p.uniqueId >= fallbackUid) {
+                fallback = p;
+                fallbackUid = p.uniqueId;
+            }
+        }
+        return fallback;
     }
 
     function syncLastActive(): void {
-        const keys = playingKeys ? playingKeys.split(",") : [];
+        const keys = root.playingKeys;
         const started = keys.filter(k => !root.wasPlayingKeys.includes(k));
+        const replaced = root.lastActiveUid >= 0 && root.lastActiveName && !list.some(p => p.dbusName === root.lastActiveName && p.uniqueId === root.lastActiveUid);
         root.wasPlayingKeys = keys;
 
         if (started.length)
             root.markActive(started[0]);
+        else if (replaced)
+            // The remembered player was replaced while paused, so re-target its name.
+            root.markActiveByName(root.lastActiveName);
     }
 
-    function markActive(dbusName: string): void {
-        if (!dbusName)
+    function markActive(key: string): void {
+        if (!key)
             return;
 
+        const at = key.lastIndexOf("@");
+        const dbusName = at >= 0 ? key.slice(0, at) : key;
+        const uid = at >= 0 ? Number(key.slice(at + 1)) : -1;
+
         root.lastActiveName = dbusName;
+        root.lastActiveUid = uid;
 
         // Starting playback elsewhere takes the keys over from a picked player.
         const pinned = picked;
@@ -59,13 +88,30 @@ Singleton {
             props.manualActiveName = "";
     }
 
+    // Re-points the target at the freshest object behind a service name.
+    function markActiveByName(dbusName: string): void {
+        if (!dbusName)
+            return;
+
+        let best = null;
+        for (const p of list) {
+            if (p.dbusName === dbusName && (!best || p.uniqueId >= best.uniqueId))
+                best = p;
+        }
+        if (best)
+            root.markActive(`${best.dbusName}@${best.uniqueId}`);
+    }
+
     // Picking a player in the dashboard targets it right away, even if it is paused.
     function pick(player: MprisPlayer): void {
         const name = player?.dbusName ?? "";
         props.manualActiveName = name;
+        root.manualActiveUid = player?.uniqueId ?? -1;
 
-        if (name)
+        if (name) {
             root.lastActiveName = name;
+            root.lastActiveUid = player?.uniqueId ?? -1;
+        }
     }
 
     function getIdentity(player: MprisPlayer): string {
@@ -117,13 +163,16 @@ Singleton {
     onActiveChanged: lastNowPlayingKey = ""
     onPlayingKeysChanged: root.syncLastActive()
     onListChanged: {
-        // Players that went away cannot be targeted any more. A player that re-registers under the
-        // same name resolves to the fresh object through findByName, so it needs no handling.
-        if (root.lastActiveName && !list.some(p => p.dbusName === root.lastActiveName))
+        // Players that went away cannot be targeted any more.
+        if (root.lastActiveName && !list.some(p => p.dbusName === root.lastActiveName)) {
             root.lastActiveName = "";
+            root.lastActiveUid = -1;
+        }
 
-        if (props.manualActiveName && !list.some(p => p.dbusName === props.manualActiveName))
+        if (props.manualActiveName && !list.some(p => p.dbusName === props.manualActiveName)) {
             props.manualActiveName = "";
+            root.manualActiveUid = -1;
+        }
     }
 
     Component.onCompleted: root.syncLastActive()
@@ -202,7 +251,7 @@ Singleton {
             const la = root.lastActive;
             const playing = root.list.filter(p => p.isPlaying).map(p => root.getIdentity(p));
             const ids = root.list.map(p => `${root.getIdentity(p)}#${p.uniqueId}@${p.dbusName}`);
-            return `active=${a ? `${root.getIdentity(a)}@${a.dbusName}` : "none"} lastActive=${root.getIdentity(la) || "none"} pinned=${root.getIdentity(root.picked) || "none"} laName=${root.lastActiveName || "none"} pinName=${props.manualActiveName || "none"} playing=[${playing.join(", ")}] seen=[${ids.join(", ")}] keys=${root.playingKeys}`;
+            return `active=${a ? `${root.getIdentity(a)}@${a.dbusName}#${a.uniqueId}` : "none"} lastActive=${root.getIdentity(la) || "none"} pinned=${root.getIdentity(root.picked) || "none"} laName=${root.lastActiveName || "none"} laUid=${root.lastActiveUid} pinName=${props.manualActiveName || "none"} playing=[${playing.join(", ")}] seen=[${ids.join(", ")}] keys=${root.playingKeys.join(", ")} was=[${root.wasPlayingKeys.join(", ")}]`;
         }
 
         function getActive(prop: string): string {
