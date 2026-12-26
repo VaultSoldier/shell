@@ -2,7 +2,6 @@ pragma Singleton
 
 import QtQml
 import Quickshell
-import Quickshell.Io
 import Quickshell.Services.Mpris
 import Caelestia
 import Caelestia.Config
@@ -245,7 +244,7 @@ Singleton {
         onPressed: root.active?.stop()
     }
 
-    IpcHandler {
+    InternalIpc.Handler {
         function debug(): string {
             const a = root.active;
             const la = root.lastActive;
